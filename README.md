@@ -1,8 +1,23 @@
-# TetriX
+# Games
+
+Two desktop games written in Python. Each runs independently from the repository root.
+
+| Game | Start | Dependencies |
+| --- | --- | --- |
+| [TetriX](TetriX.py) | `python3 TetriX.py` | Pygame and optional NumPy audio |
+| [Snake](Snake.pyw) | `python3 Snake.pyw` | Tkinter |
+
+## Snake
+
+Use the arrow keys to collect food and avoid the walls and your own tail. Fill the board to win. Press **R** to restart. The game saves your best score locally in `Admin/SnakeGame.High.txt`.
+
+On Linux Mint and Ubuntu, install Tkinter with `sudo apt install python3-tk` if your Python installation does not include it.
+
+## TetriX
 
 > A Tetris-inspired desktop game built with Python and Pygame, focused on game-loop design, piece generation, input handling, persistence, and visual/audio effects.
 
-## Current implementation
+### Current implementation
 
 The game currently includes:
 
@@ -20,11 +35,9 @@ The game currently includes:
 - Particle effects, flashes, glow effects, screen shake, and animated line clears
 - Procedurally generated sound effects
 
-The project is **Tetris-inspired** rather than a claim of exact adherence to an official Tetris ruleset.
+### Installation
 
-## Installation
-
-The current program imports both Pygame and NumPy, so install both:
+Install Pygame to play. NumPy enables the generated sound effects and is optional.
 
 ```bash
 python -m pip install pygame numpy
@@ -32,13 +45,13 @@ python -m pip install pygame numpy
 
 Python 3.8+ is recommended.
 
-## Run
+### Run
 
 ```bash
 python TetriX.py
 ```
 
-## Controls
+### Controls
 
 | Key | Action |
 |---|---|
@@ -51,9 +64,9 @@ python TetriX.py
 | R | Restart after game over |
 | Q | Quit after game over |
 
-## Game mechanics
+### Game mechanics
 
-### Scoring
+#### Scoring
 
 The current scoring values are:
 
@@ -66,11 +79,11 @@ The current scoring values are:
 
 Levels increase every 10 cleared lines, with faster falling speed at higher levels.
 
-### Seven-piece bag
+#### Seven-piece bag
 
 Each bag contains one I, O, T, S, Z, J, and L piece. The bag is shuffled before pieces are consumed, reducing long runs without a given piece.
 
-## Technical structure
+### Technical structure
 
 The main implementation is centered around:
 
@@ -79,19 +92,17 @@ The main implementation is centered around:
 - `SoundManager` — procedural audio
 - `Particle` — visual effects
 
-The repository is intentionally compact and currently keeps the game logic in a single main Python source file.
+TetriX keeps its gameplay and rendering code in `TetriX.py`.
 
-## Persistence
+### Persistence
 
-High scores are written to `tetris_scores.json` when the game records a score. The file is runtime data rather than required source code.
+The game records a score once when a new or held piece cannot spawn. It keeps the ten highest scores in `tetris_scores.json`. Time spent paused or on the game-over screen is excluded from performance statistics.
 
 ## Development
 
-A GitHub Actions workflow performs a Python compile check with the project dependencies installed.
+Run `python -m unittest discover -s tests -v` for the same checks used in CI. The tests use SDL's dummy video and audio drivers.
 
-The project is a standalone learning/game-development project; there is not currently a comprehensive automated gameplay test suite.
-
-## Known scope
+### Platform notes
 
 This is a desktop game prototype and learning project. Performance and behavior can vary by operating system, Pygame version, audio backend, and hardware.
 

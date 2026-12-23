@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.venv/
+tetris_scores.json
+Admin/SnakeGame.High.txt
