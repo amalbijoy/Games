@@ -140,6 +140,28 @@ class GameTests(unittest.TestCase):
         self.assertEqual((piece.x, piece.y), (3, 0))
         play.assert_not_called()
 
+    def test_multiple_lines_clear_without_removing_surviving_blocks(self):
+        board = self.board
+        bottom = game.GRID_HEIGHT - 1
+        for rows in [(bottom - 1, bottom), (bottom - 2, bottom), tuple(range(bottom - 3, bottom + 1))]:
+            with self.subTest(rows=rows):
+                board.grid = [[0] * game.GRID_WIDTH for _ in range(game.GRID_HEIGHT)]
+                board.locked_positions = {}
+                for y in rows:
+                    for x in range(game.GRID_WIDTH):
+                        board.grid[y][x] = 1
+                        board.locked_positions[(x, y)] = 1
+                survivor = min(rows) - 1
+                board.grid[survivor][0] = 6
+                board.locked_positions[(0, survivor)] = 6
+                self.assertEqual(board.clear_lines(), len(rows))
+                expected = {(0, survivor + len(rows)): 6}
+                self.assertEqual(board.locked_positions, expected)
+                self.assertEqual(len(board.grid), game.GRID_HEIGHT)
+                occupied = {(x, y): v for y, row in enumerate(board.grid)
+                            for x, v in enumerate(row) if v}
+                self.assertEqual(occupied, expected)
+
     def test_locked_positions_and_line_clear_animation_preserve_fallen_rows(self):
         board = self.board
         bottom = game.GRID_HEIGHT - 1

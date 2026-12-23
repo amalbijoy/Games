@@ -469,10 +469,10 @@ class TetrisGame:
                 self.sound_manager.play_sound('line_clear')
                 self.screen_shake = 4
 
-            # Remove cleared lines
-            for y in sorted(lines_to_clear, reverse=True):
+            # Delete in descending order so the remaining row indices stay valid.
+            for y in reversed(lines_to_clear):
                 del self.grid[y]
-                self.grid.insert(0, [0] * GRID_WIDTH)
+            self.grid[:0] = [[0] * GRID_WIDTH for _ in lines_to_clear]
 
             # Update locked positions, dropping cleared rows before shifting survivors down
             new_locked = {}

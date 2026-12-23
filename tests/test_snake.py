@@ -199,6 +199,26 @@ class SnakeTests(unittest.TestCase):
                 (snake["GAME_WIDTH"] / 2, snake["GAME_HEIGHT"] / 2),
             )
 
+    def test_resume_after_eating_uses_the_visible_food(self):
+        win = FakeWindow()
+        with patch.dict(
+            snake_globals, window=win, canvas=FakeCanvas(), label=FakeLabel(),
+            direction_queue=deque(maxlen=2), after_id=None,
+        ):
+            x, y = snake["initial_snake_coordinates"]()[0]
+            step = snake["SPACE_SIZE"]
+            placements = [[x, y + step], [x, y + 2 * step], [0, 0]]
+            with patch.object(snake["Food"], "generate_food", side_effect=placements):
+                snake["restart_game"]()
+                _, _, tick, args = win.scheduled[-1]
+                tick(*args)
+                self.assertEqual(snake_globals["score"], 1)
+                snake["toggle_pause"]()
+                snake["toggle_pause"]()
+                _, _, tick, args = win.scheduled[-1]
+                tick(*args)
+                self.assertEqual(snake_globals["score"], 2)
+
     def test_pause_toggle_and_win_center_coordinates(self):
         fake_canvas = FakeCanvas(width=1, height=1)
         fake_window = FakeWindow()
@@ -254,6 +274,10 @@ class SnakeTests(unittest.TestCase):
                 path.write_text("personal note", encoding="utf-8")
                 snake["save_high_score"](99)
                 self.assertEqual(path.read_text(encoding="utf-8"), "personal note")
+
+                path.write_bytes(b"\xff")
+                snake["save_high_score"](99)
+                self.assertEqual(path.read_bytes(), b"\xff")
 
             # Bare filename (empty dirname) must save cleanly in CWD
             with patch.dict(snake_globals, HIGH_SCORE_FILE="SnakeGame.High.txt"):

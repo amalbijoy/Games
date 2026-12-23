@@ -89,7 +89,7 @@ def save_high_score(new_score):
         try:
             with open(HIGH_SCORE_FILE, 'r', encoding='utf-8') as file:
                 raw = file.read().strip()
-        except OSError:
+        except (OSError, UnicodeDecodeError):
             print("Warning: Could not read existing high score file; leaving it unchanged")
             return
         if raw:
@@ -148,6 +148,10 @@ class Snake:
 # Food class
 class Food:
     def __init__(self, snake_coordinates):
+        self.respawn(snake_coordinates)
+
+    def respawn(self, snake_coordinates):
+        # Pause and resume keep a reference to this same food object.
         self.coordinates = self.generate_food(snake_coordinates)
         if self.coordinates is not None and canvas is not None:
             canvas.create_oval(
@@ -211,7 +215,7 @@ def next_turn(snake, food):
         score += 1
         label.config(text=f"Score: {score}")
         canvas.delete("food")
-        food = Food(snake.coordinates)
+        food.respawn(snake.coordinates)
         if food.coordinates is None:
             game_win()
             return
