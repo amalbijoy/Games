@@ -3,22 +3,37 @@ import random
 import json
 import os
 import math
+import tempfile
 from enum import Enum
 try:
     import numpy as np
 except ImportError:
     np = None
 
-# Initialize pygame
-pygame.init()
+# Lazily initialized by init_pygame() so importing TetriX has no side effects
+SOUND_AVAILABLE = None
 
-# Try to initialize sound - if it fails, continue without sound
-try:
-    pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=512)
-    SOUND_AVAILABLE = True
-except pygame.error:
-    SOUND_AVAILABLE = False
-    print("# Sound initialization failed - continuing without sound.")
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+HIGH_SCORES_FILE = os.path.join(BASE_DIR, "tetris_scores.json")
+
+def init_pygame():
+    """Initialize pygame video and optional audio once."""
+    global SOUND_AVAILABLE
+    if not pygame.get_init():
+        try:
+            pygame.mixer.pre_init(frequency=22050, size=-16, channels=2, buffer=512)
+        except (pygame.error, NotImplementedError):
+            pass
+        pygame.init()
+    if SOUND_AVAILABLE is None:
+        try:
+            if not pygame.mixer.get_init():
+                pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=512)
+            SOUND_AVAILABLE = True
+        except (pygame.error, NotImplementedError):
+            SOUND_AVAILABLE = False
+            print("# Sound initialization failed - continuing without sound.")
+    return SOUND_AVAILABLE
 
 # Screen dimensions
 SCREEN_WIDTH = 400
@@ -72,6 +87,13 @@ SHAPES = {
     'Z': {'shape': [[1, 1, 0], [0, 1, 1]], 'color': 7},
     'J': {'shape': [[1, 0, 0], [1, 1, 1]], 'color': 2},
     'L': {'shape': [[0, 0, 1], [1, 1, 1]], 'color': 3}
+}
+
+# Wall-kick offsets tried when rotating trimmed piece matrices
+WALL_KICKS = {
+    'I': [(0, 0), (-1, 0), (1, 0), (-2, 0), (2, 0), (-3, 0), (0, -1), (0, -2), (0, -3)],
+    'O': [(0, 0)],
+    'DEFAULT': [(0, 0), (-1, 0), (1, 0), (0, -1), (-1, -1), (1, -1)],
 }
 
 class GameState(Enum):
@@ -181,7 +203,7 @@ class SoundManager:
         except ImportError:
             print("# NumPy not installed - sounds disabled. Run: pip install numpy")
             self.sfx_enabled = False
-        except Exception as e:
+        except (pygame.error, ValueError, NotImplementedError) as e:
             print(f"# Could not create sounds: {e}")
             self.sfx_enabled = False
 
@@ -228,6 +250,7 @@ class Tetrimino:
 
 class TetrisGame:
     def __init__(self):
+        init_pygame()
         self.screen = pygame.display.set_mode((SCREEN_WIDTH + SIDE_PANEL_WIDTH, SCREEN_HEIGHT))
         pygame.display.set_caption("TetriX")
         self.clock = pygame.time.Clock()
@@ -236,6 +259,13 @@ class TetrisGame:
         self.font_large = pygame.font.Font(None, 36)
         self.font_medium = pygame.font.Font(None, 24)
         self.font_small = pygame.font.Font(None, 18)
+
+        # Cached block and effect surfaces to avoid per-frame allocations
+        self._block_surface_cache = {}
+        self._glow_surface_cache = {}
+        self._mini_block_cache = {}
+        self._row_flash_cache = {}
+        self._flash_surface = None
 
         # Sound manager
         self.sound_manager = SoundManager()
@@ -272,6 +302,7 @@ class TetrisGame:
         self.particles = []
         self.line_clear_animation = 0
         self.line_clear_rows = []
+        self.line_clear_snapshots = {}
         self.screen_shake = 0
         self.flash_effect = 0
         self.generate_next_pieces()
@@ -300,50 +331,55 @@ class TetrisGame:
         return max(50, 500 - (self.level - 1) * 50)
 
     def move_piece(self, dx, dy, rotate=False):
-        """Move or rotate the current piece if valid"""
+        """Move or rotate the current piece if valid (with wall kicks on rotation)."""
         if not self.current_piece or self.state != GameState.PLAYING:
             return False
 
-        old_shape = self.current_piece.shape
+        piece = self.current_piece
+        base_x = piece.x + dx
+        base_y = piece.y + dy
+
         if rotate:
-            self.current_piece.shape = self.current_piece.rotate()
-
-        self.current_piece.x += dx
-        self.current_piece.y += dy
-
-        if not self.current_piece._valid_position(
-            self.current_piece.x, self.current_piece.y,
-            self.current_piece.shape, self.grid):
-            # Revert changes
-            self.current_piece.x -= dx
-            self.current_piece.y -= dy
-            if rotate:
-                self.current_piece.shape = old_shape
+            rotated_shape = piece.rotate()
+            kicks = WALL_KICKS.get(piece.piece_type, WALL_KICKS['DEFAULT'])
+            for kick_x, kick_y in kicks:
+                candidate_x = base_x + kick_x
+                candidate_y = base_y + kick_y
+                if kick_y < 0 and candidate_y < 0:
+                    continue
+                if piece._valid_position(candidate_x, candidate_y, rotated_shape, self.grid):
+                    piece.shape = rotated_shape
+                    piece.x = candidate_x
+                    piece.y = candidate_y
+                    piece.rotation_state = (piece.rotation_state + 1) % 4
+                    self.sound_manager.play_sound('rotate')
+                    return True
             return False
 
-        # Play sound effects
-        if rotate:
-            self.sound_manager.play_sound('rotate')
-        elif dx != 0 or dy != 0:
+        if not piece._valid_position(base_x, base_y, piece.shape, self.grid):
+            return False
+
+        piece.x = base_x
+        piece.y = base_y
+        if dx != 0 or dy != 0:
             self.sound_manager.play_sound('move')
 
         return True
 
     def hard_drop(self):
-        """Drop piece to the bottom"""
-        if not self.current_piece:
+        """Drop piece to the bottom without spamming move sounds."""
+        if not self.current_piece or self.state != GameState.PLAYING:
             return
 
-        drop_distance = 0
-        while self.move_piece(0, 1):
-            drop_distance += 1
-
+        ghost_y = self.current_piece.get_ghost_y(self.grid)
+        drop_distance = ghost_y - self.current_piece.y
+        self.current_piece.y = ghost_y
         self.score += drop_distance * 2
         self.lock_piece()
 
     def hold_current_piece(self):
         """Hold the current piece"""
-        if not self.can_hold or not self.current_piece:
+        if not self.can_hold or not self.current_piece or self.state != GameState.PLAYING:
             return
 
         if self.hold_piece is None:
@@ -355,6 +391,7 @@ class TetrisGame:
             self.hold_piece = Tetrimino(previous)
             self.check_spawn()
 
+        self.drop_time = pygame.time.get_ticks()
         self.can_hold = False
 
     def spawn_next_piece(self):
@@ -362,14 +399,13 @@ class TetrisGame:
         self.current_piece = self.next_pieces.pop(0)
         self.generate_next_pieces()
         self.can_hold = True
-        self.total_pieces += 1
 
         self.check_spawn()
 
     def check_spawn(self):
         """Record a blocked spawn once, including a swap with the held piece."""
         piece = self.current_piece
-        if self.state == GameState.GAME_OVER:
+        if piece is None or self.state == GameState.GAME_OVER:
             return
         if not piece._valid_position(piece.x, piece.y, piece.shape, self.grid):
             self.state = GameState.GAME_OVER
@@ -378,7 +414,7 @@ class TetrisGame:
 
     def lock_piece(self):
         """Lock the current piece in place"""
-        if not self.current_piece:
+        if not self.current_piece or self.state != GameState.PLAYING:
             return
 
         # Add lock particles
@@ -397,18 +433,20 @@ class TetrisGame:
                 if value:
                     grid_x = self.current_piece.x + x
                     grid_y = self.current_piece.y + y
-                    if 0 <= grid_y < GRID_HEIGHT:
+                    if 0 <= grid_y < GRID_HEIGHT and 0 <= grid_x < GRID_WIDTH:
                         self.grid[grid_y][grid_x] = self.current_piece.color
                         self.locked_positions[(grid_x, grid_y)] = self.current_piece.color
 
-        # Update statistics
+        # Update statistics (counted on lock so holds do not inflate piece totals)
         self.stats[self.current_piece.piece_type] += 1
+        self.total_pieces += 1
 
         # Clear lines and calculate score
         lines_cleared = self.clear_lines()
         self.calculate_score(lines_cleared)
 
-        # Spawn next piece
+        # Spawn next piece with a fresh drop interval
+        self.drop_time = pygame.time.get_ticks()
         self.spawn_next_piece()
 
     def clear_lines(self):
@@ -419,7 +457,9 @@ class TetrisGame:
                 lines_to_clear.append(y)
 
         if lines_to_clear:
-            self.create_line_clear_effect(lines_to_clear)
+            cleared_rows = set(lines_to_clear)
+            cleared_snapshots = {y: self.grid[y][:] for y in lines_to_clear}
+            self.create_line_clear_effect(lines_to_clear, cleared_snapshots)
 
             # Play appropriate sound
             if len(lines_to_clear) == 4:
@@ -429,14 +469,16 @@ class TetrisGame:
                 self.sound_manager.play_sound('line_clear')
                 self.screen_shake = 4
 
-            # Remove cleared lines
-            for y in sorted(lines_to_clear, reverse=True):
+            # Delete in descending order so the remaining row indices stay valid.
+            for y in reversed(lines_to_clear):
                 del self.grid[y]
-                self.grid.insert(0, [0] * GRID_WIDTH)
+            self.grid[:0] = [[0] * GRID_WIDTH for _ in lines_to_clear]
 
-            # Update locked positions
+            # Update locked positions, dropping cleared rows before shifting survivors down
             new_locked = {}
             for (x, py), color in self.locked_positions.items():
+                if py in cleared_rows:
+                    continue
                 lines_below = sum(1 for line_y in lines_to_clear if line_y > py)
                 new_y = py + lines_below
                 if new_y < GRID_HEIGHT:
@@ -483,10 +525,14 @@ class TetrisGame:
         for particle in self.particles:
             particle.draw(self.screen)
 
-    def create_line_clear_effect(self, rows):
+    def create_line_clear_effect(self, rows, snapshots=None):
         """Create visual effect for line clearing"""
         self.line_clear_animation = 30
-        self.line_clear_rows = rows
+        self.line_clear_rows = list(rows)
+        if snapshots is None:
+            self.line_clear_snapshots = {y: self.grid[y][:] for y in rows if 0 <= y < GRID_HEIGHT}
+        else:
+            self.line_clear_snapshots = {y: row[:] for y, row in snapshots.items()}
         self.flash_effect = 10
 
         # Add particles for each cleared line
@@ -496,28 +542,52 @@ class TetrisGame:
                 screen_y = row * BLOCK_SIZE + BLOCK_SIZE // 2
                 self.add_particles(screen_x, screen_y, 5)
 
+    def _get_glow_surface(self, color):
+        glow_surface = self._glow_surface_cache.get(color)
+        if glow_surface is None:
+            glow_surface = pygame.Surface((BLOCK_SIZE + 4, BLOCK_SIZE + 4), pygame.SRCALPHA)
+            glow_color = (*TETRIS_COLORS[color][:3], 50)
+            pygame.draw.rect(glow_surface, glow_color, (0, 0, BLOCK_SIZE + 4, BLOCK_SIZE + 4))
+            self._glow_surface_cache[color] = glow_surface
+        return glow_surface
+
+    def _get_block_surface(self, color, alpha):
+        clamped_alpha = max(0, min(255, int(alpha)))
+        key = (color, clamped_alpha)
+        block_surface = self._block_surface_cache.get(key)
+        if block_surface is None:
+            if len(self._block_surface_cache) >= 256:
+                self._block_surface_cache.clear()
+            block_surface = pygame.Surface((BLOCK_SIZE, BLOCK_SIZE), pygame.SRCALPHA)
+            base_rgb = TETRIS_COLORS[color][:3]
+            for i in range(BLOCK_SIZE):
+                gradient_alpha = int(clamped_alpha * (0.7 + 0.3 * (1 - i / BLOCK_SIZE)))
+                gradient_color = (*base_rgb, gradient_alpha)
+                pygame.draw.rect(block_surface, gradient_color, (0, i, BLOCK_SIZE - i // 2, 1))
+            self._block_surface_cache[key] = block_surface
+        return block_surface
+
+    def _get_row_flash_surface(self, alpha):
+        clamped_alpha = max(0, min(255, int(alpha)))
+        surface = self._row_flash_cache.get(clamped_alpha)
+        if surface is None:
+            if len(self._row_flash_cache) >= 64:
+                self._row_flash_cache.clear()
+            surface = pygame.Surface((SCREEN_WIDTH, BLOCK_SIZE), pygame.SRCALPHA)
+            surface.fill((255, 255, 255, clamped_alpha))
+            self._row_flash_cache[clamped_alpha] = surface
+        return surface
+
     def draw_enhanced_block(self, x, y, color, alpha=255, glow=False):
-        """Draw a block with enhanced visual effects"""
+        """Draw a block with enhanced visual effects using cached surfaces."""
         rect = pygame.Rect(x, y, BLOCK_SIZE, BLOCK_SIZE)
 
         # Glow effect for special pieces
         if glow:
-            glow_surface = pygame.Surface((BLOCK_SIZE + 4, BLOCK_SIZE + 4), pygame.SRCALPHA)
-            glow_color = (*TETRIS_COLORS[color][:3], 50)
-            pygame.draw.rect(glow_surface, glow_color, (0, 0, BLOCK_SIZE + 4, BLOCK_SIZE + 4))
-            self.screen.blit(glow_surface, (x - 2, y - 2))
+            self.screen.blit(self._get_glow_surface(color), (x - 2, y - 2))
 
-        # Main block color with alpha
-        block_surface = pygame.Surface((BLOCK_SIZE, BLOCK_SIZE), pygame.SRCALPHA)
-
-        # Add gradient effect
-        for i in range(BLOCK_SIZE):
-            gradient_alpha = int(alpha * (0.7 + 0.3 * (1 - i / BLOCK_SIZE)))
-            gradient_color = (*TETRIS_COLORS[color][:3], gradient_alpha)
-            pygame.draw.rect(block_surface, gradient_color, (0, i, BLOCK_SIZE - i // 2, 1))
-
-        # Draw the main block
-        self.screen.blit(block_surface, rect)
+        # Main block color with alpha gradient
+        self.screen.blit(self._get_block_surface(color, alpha), rect)
 
         # Enhanced border
         border_color = tuple(min(255, c + 50) for c in TETRIS_COLORS[color][:3])
@@ -552,33 +622,42 @@ class TetrisGame:
 
         # Flash effect
         if self.flash_effect > 0:
-            flash_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
+            if self._flash_surface is None:
+                self._flash_surface = pygame.Surface((SCREEN_WIDTH, SCREEN_HEIGHT), pygame.SRCALPHA)
             flash_alpha = int(50 * (self.flash_effect / 10))
-            flash_surface.fill((255, 255, 255, flash_alpha))
-            self.screen.blit(flash_surface, (shake_x, shake_y))
+            self._flash_surface.fill((255, 255, 255, flash_alpha))
+            self.screen.blit(self._flash_surface, (shake_x, shake_y))
             self.flash_effect -= 1
 
-        # Draw locked pieces with line clear animation
+        # Draw locked pieces solidly (fallen rows must not inherit line-clear flash)
         for y in range(GRID_HEIGHT):
             for x in range(GRID_WIDTH):
                 if self.grid[y][x] != 0:
                     screen_x = x * BLOCK_SIZE + shake_x
                     screen_y = y * BLOCK_SIZE + shake_y
+                    self.draw_enhanced_block(screen_x, screen_y, self.grid[y][x], 255)
 
-                    # Line clear animation
-                    alpha = 255
-                    if y in self.line_clear_rows and self.line_clear_animation > 0:
-                        alpha = int(255 * (self.line_clear_animation / 30))
-                        if self.line_clear_animation % 6 < 3:
-                            alpha = 100
-
-                    self.draw_enhanced_block(screen_x, screen_y, self.grid[y][x], alpha)
-
-        # Update line clear animation
+        # Overlay line-clear animation using snapshots of the removed rows
         if self.line_clear_animation > 0:
+            alpha = int(255 * (self.line_clear_animation / 30))
+            if self.line_clear_animation % 6 < 3:
+                alpha = min(255, alpha + 80)
+            row_flash = self._get_row_flash_surface(alpha // 2)
+            for row_y in self.line_clear_rows:
+                if 0 <= row_y < GRID_HEIGHT:
+                    screen_y = row_y * BLOCK_SIZE + shake_y
+                    snapshot = self.line_clear_snapshots.get(row_y)
+                    if snapshot:
+                        for x, color in enumerate(snapshot):
+                            if color != 0:
+                                self.draw_enhanced_block(
+                                    x * BLOCK_SIZE + shake_x, screen_y, color, alpha
+                                )
+                    self.screen.blit(row_flash, (shake_x, screen_y))
             self.line_clear_animation -= 1
             if self.line_clear_animation == 0:
                 self.line_clear_rows = []
+                self.line_clear_snapshots = {}
 
         # Draw ghost piece
         if self.current_piece and self.state == GameState.PLAYING:
@@ -622,23 +701,27 @@ class TetrisGame:
         return pps, lps, elapsed_time
 
     def draw_mini_piece(self, piece, x, y, size=20, alpha=255):
-        """Draw enhanced miniature piece"""
+        """Draw enhanced miniature piece using cached block surfaces."""
         if not piece:
             return
+
+        clamped_alpha = max(0, min(255, int(alpha)))
+        cache_key = (piece.color, size, clamped_alpha)
+        mini_surface = self._mini_block_cache.get(cache_key)
+        if mini_surface is None:
+            if len(self._mini_block_cache) >= 256:
+                self._mini_block_cache.clear()
+            mini_surface = pygame.Surface((size, size), pygame.SRCALPHA)
+            base_rgb = TETRIS_COLORS[piece.color][:3]
+            mini_surface.fill((*base_rgb, clamped_alpha))
+            border_color = tuple(min(255, c + 50) for c in base_rgb)
+            pygame.draw.rect(mini_surface, border_color, (0, 0, size, size), 1)
+            self._mini_block_cache[cache_key] = mini_surface
 
         for py, row in enumerate(piece.shape):
             for px, value in enumerate(row):
                 if value:
-                    rect = pygame.Rect(x + px * size, y + py * size, size, size)
-                    # Create surface with alpha
-                    mini_surface = pygame.Surface((size, size), pygame.SRCALPHA)
-                    color = (*TETRIS_COLORS[piece.color][:3], alpha)
-                    mini_surface.fill(color)
-
-                    # Add border
-                    border_color = tuple(min(255, c + 50) for c in TETRIS_COLORS[piece.color][:3])
-                    pygame.draw.rect(mini_surface, border_color, (0, 0, size, size), 1)
-                    self.screen.blit(mini_surface, rect)
+                    self.screen.blit(mini_surface, (x + px * size, y + py * size))
 
     def draw_side_panel(self):
         """Enhanced side panel with more information"""
@@ -852,29 +935,68 @@ class TetrisGame:
                 self.lock_piece()
             self.drop_time = current_time
 
+    def _normalize_scores(self, values):
+        valid = [score for score in values if type(score) is int and score >= 0]
+        valid.sort(reverse=True)
+        return valid[:10]
+
     def load_high_scores(self):
-        """Load high scores from file"""
+        """Load validated, sorted top-10 high scores from next to TetriX.py."""
         try:
-            if os.path.exists("tetris_scores.json"):
-                with open("tetris_scores.json", "r") as f:
+            if os.path.exists(HIGH_SCORES_FILE):
+                with open(HIGH_SCORES_FILE, "r", encoding="utf-8") as f:
                     values = json.load(f)
                     if isinstance(values, list):
-                        return [score for score in values if type(score) is int and score >= 0]
+                        return self._normalize_scores(values)
         except (OSError, ValueError):
             pass
         return []
 
     def save_high_score(self):
-        """Save high score if applicable"""
-        self.high_scores.append(self.score)
-        self.high_scores.sort(reverse=True)
-        self.high_scores = self.high_scores[:10]  # Keep top 10
+        """Atomically save top-10 high scores without clobbering invalid files."""
+        if type(self.score) is not int or self.score < 0:
+            return
 
+        base_scores = list(self.high_scores)
+        if os.path.exists(HIGH_SCORES_FILE):
+            try:
+                with open(HIGH_SCORES_FILE, "r", encoding="utf-8") as f:
+                    values = json.load(f)
+            except (OSError, ValueError):
+                print("# Warning: Existing high score file is unreadable or invalid; leaving it unchanged.")
+                return
+            if not isinstance(values, list):
+                print("# Warning: Existing high score file is not a list; leaving it unchanged.")
+                return
+            base_scores = values
+
+        self.high_scores = self._normalize_scores(base_scores + [self.score])
+
+        parent_dir = os.path.dirname(HIGH_SCORES_FILE)
+        target_dir = parent_dir or "."
+        tmp_path = None
         try:
-            with open("tetris_scores.json", "w") as f:
+            if parent_dir:
+                os.makedirs(parent_dir, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=target_dir,
+                prefix=".tetris_scores_",
+                delete=False,
+            ) as f:
+                tmp_path = f.name
                 json.dump(self.high_scores, f)
+            os.replace(tmp_path, HIGH_SCORES_FILE)
+            tmp_path = None
         except OSError:
             pass
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
 
     def run(self):
         """Main game loop"""

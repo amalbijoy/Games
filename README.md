@@ -9,7 +9,7 @@ Two desktop games written in Python. Each runs independently from the repository
 
 ## Snake
 
-Use the arrow keys to collect food and avoid the walls and your own tail. Fill the board to win. Press **R** to restart. The game saves your best score locally in `Admin/SnakeGame.High.txt`.
+Use the arrow keys or **WASD** to collect food and avoid the walls and your own tail. Fill the board to win. Press **P** to pause or resume and **R** to restart. The game saves your best score locally in `Admin/SnakeGame.High.txt`.
 
 On Linux Mint and Ubuntu, install Tkinter with `sudo apt install python3-tk` if your Python installation does not include it.
 
@@ -22,7 +22,7 @@ On Linux Mint and Ubuntu, install Tkinter with `sudo apt install python3-tk` if 
 The game currently includes:
 
 - Seven-piece bag randomization
-- Piece movement and rotation
+- Piece movement and rotation with wall kicks
 - Soft drop and hard drop
 - Hold piece
 - Ghost-piece preview
@@ -96,7 +96,7 @@ TetriX keeps its gameplay and rendering code in `TetriX.py`.
 
 ### Persistence
 
-The game records a score once when a new or held piece cannot spawn. It keeps the ten highest scores in `tetris_scores.json`. Time spent paused or on the game-over screen is excluded from performance statistics.
+The game records a score once when a new or held piece cannot spawn. It keeps the ten highest scores in `tetris_scores.json` next to `TetriX.py`. Time spent paused or on the game-over screen is excluded from performance statistics.
 
 ## Development
 
