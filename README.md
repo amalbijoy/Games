@@ -24,7 +24,7 @@ The project is **Tetris-inspired** rather than a claim of exact adherence to an 
 
 ## Installation
 
-The current program imports both Pygame and NumPy, so install both:
+Install Pygame to play. NumPy enables the generated sound effects and is optional.
 
 ```bash
 python -m pip install pygame numpy
@@ -83,13 +83,11 @@ The repository is intentionally compact and currently keeps the game logic in a 
 
 ## Persistence
 
-High scores are written to `tetris_scores.json` when the game records a score. The file is runtime data rather than required source code.
+The game records a score once when a new or held piece cannot spawn. It keeps the ten highest scores in `tetris_scores.json`. Time spent paused or on the game-over screen is excluded from performance statistics.
 
 ## Development
 
-A GitHub Actions workflow performs a Python compile check with the project dependencies installed.
-
-The project is a standalone learning/game-development project; there is not currently a comprehensive automated gameplay test suite.
+Run `python -m unittest discover -s tests -v` for the same checks used in CI. The tests use SDL's dummy video and audio drivers.
 
 ## Known scope
 

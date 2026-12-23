@@ -4,7 +4,10 @@ import json
 import os
 import math
 from enum import Enum
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None
 
 # Initialize pygame
 pygame.init()
@@ -13,7 +16,7 @@ pygame.init()
 try:
     pygame.mixer.init(frequency=22050, size=-16, channels=2, buffer=512)
     SOUND_AVAILABLE = True
-except:
+except pygame.error:
     SOUND_AVAILABLE = False
     print("# Sound initialization failed - continuing without sound.")
 
@@ -113,6 +116,10 @@ class SoundManager:
         """Create simple sound effects using pygame.sndarray"""
         if not SOUND_AVAILABLE:
             return
+        if np is None:
+            print("# NumPy not installed - sounds disabled. Run: pip install numpy")
+            self.sfx_enabled = False
+            return
         try:
             # Create simple beep sounds
             sample_rate = 22050
@@ -182,7 +189,7 @@ class SoundManager:
         if self.sfx_enabled and sound_name in self.sounds:
             try:
                 self.sounds[sound_name].play()
-            except:
+            except pygame.error:
                 pass
 
 class Tetrimino:
@@ -233,26 +240,9 @@ class TetrisGame:
         # Sound manager
         self.sound_manager = SoundManager()
 
-        # Particle system
-        self.particles = []
-
         # Game state
         self.state = GameState.MENU
         self.reset_game()
-
-        # Timing
-        self.drop_time = 0
-        self.drop_speed = 500
-
-        # Animation and effects
-        self.line_clear_animation = 0
-        self.line_clear_rows = []
-        self.screen_shake = 0
-        self.flash_effect = 0
-
-        # Performance tracking
-        self.total_pieces = 0
-        self.start_time = pygame.time.get_ticks()
 
         # High scores
         self.high_scores = self.load_high_scores()
@@ -272,7 +262,18 @@ class TetrisGame:
         self.piece_bag = []
         self.stats = {piece: 0 for piece in SHAPES.keys()}
         self.total_pieces = 0
-        self.start_time = pygame.time.get_ticks()
+        now = pygame.time.get_ticks()
+        self.start_time = now
+        self.paused_total_ms = 0
+        self.pause_start_time = None
+        self.game_over_time = None
+        self.drop_speed = self.calculate_drop_speed()
+        self.drop_time = now
+        self.particles = []
+        self.line_clear_animation = 0
+        self.line_clear_rows = []
+        self.screen_shake = 0
+        self.flash_effect = 0
         self.generate_next_pieces()
 
     def refill_bag(self):
@@ -349,10 +350,10 @@ class TetrisGame:
             self.hold_piece = Tetrimino(self.current_piece.piece_type)
             self.spawn_next_piece()
         else:
-            # Swap current and hold pieces
-            temp_type = self.current_piece.piece_type
+            previous = self.current_piece.piece_type
             self.current_piece = Tetrimino(self.hold_piece.piece_type)
-            self.hold_piece = Tetrimino(temp_type)
+            self.hold_piece = Tetrimino(previous)
+            self.check_spawn()
 
         self.can_hold = False
 
@@ -363,11 +364,17 @@ class TetrisGame:
         self.can_hold = True
         self.total_pieces += 1
 
-        # Check for game over
-        if not self.current_piece._valid_position(
-            self.current_piece.x, self.current_piece.y,
-            self.current_piece.shape, self.grid):
+        self.check_spawn()
+
+    def check_spawn(self):
+        """Record a blocked spawn once, including a swap with the held piece."""
+        piece = self.current_piece
+        if self.state == GameState.GAME_OVER:
+            return
+        if not piece._valid_position(piece.x, piece.y, piece.shape, self.grid):
             self.state = GameState.GAME_OVER
+            self.game_over_time = pygame.time.get_ticks()
+            self.save_high_score()
 
     def lock_piece(self):
         """Lock the current piece in place"""
@@ -602,7 +609,14 @@ class TetrisGame:
 
     def calculate_performance_metrics(self):
         """Calculate performance metrics"""
-        elapsed_time = (pygame.time.get_ticks() - self.start_time) / 1000
+        if self.state == GameState.PAUSED and self.pause_start_time is not None:
+            end_time = self.pause_start_time
+        elif self.state == GameState.GAME_OVER and self.game_over_time is not None:
+            end_time = self.game_over_time
+        else:
+            end_time = pygame.time.get_ticks()
+        elapsed_ms = max(0, end_time - self.start_time - self.paused_total_ms)
+        elapsed_time = elapsed_ms / 1000
         pps = self.total_pieces / elapsed_time if elapsed_time > 0 else 0
         lps = self.lines_cleared / elapsed_time if elapsed_time > 0 else 0
         return pps, lps, elapsed_time
@@ -643,7 +657,8 @@ class TetrisGame:
         # Score with animation
         score_color = WHITE
         if self.combo > 0:
-            score_color = (255, 255 - self.combo * 20, 255 - self.combo * 20)
+            gb = max(0, 255 - self.combo * 20)
+            score_color = (255, gb, gb)
         score_text = self.font_medium.render(f"Score: {self.score:,}", True, score_color)
         self.screen.blit(score_text, (panel_x + 10, y_offset))
         y_offset += 40
@@ -803,8 +818,15 @@ class TetrisGame:
                         self.hold_current_piece()
                     elif event.key == pygame.K_p:
                         self.state = GameState.PAUSED
+                        self.pause_start_time = pygame.time.get_ticks()
                 elif self.state == GameState.PAUSED:
                     if event.key == pygame.K_p:
+                        now = pygame.time.get_ticks()
+                        if self.pause_start_time is not None:
+                            pause_duration = now - self.pause_start_time
+                            self.paused_total_ms += pause_duration
+                            self.drop_time += pause_duration
+                            self.pause_start_time = None
                         self.state = GameState.PLAYING
                 elif self.state == GameState.GAME_OVER:
                     if event.key == pygame.K_r:
@@ -835,8 +857,10 @@ class TetrisGame:
         try:
             if os.path.exists("tetris_scores.json"):
                 with open("tetris_scores.json", "r") as f:
-                    return json.load(f)
-        except:
+                    values = json.load(f)
+                    if isinstance(values, list):
+                        return [score for score in values if type(score) is int and score >= 0]
+        except (OSError, ValueError):
             pass
         return []
 
@@ -849,7 +873,7 @@ class TetrisGame:
         try:
             with open("tetris_scores.json", "w") as f:
                 json.dump(self.high_scores, f)
-        except:
+        except OSError:
             pass
 
     def run(self):
@@ -869,7 +893,6 @@ class TetrisGame:
                 if self.state == GameState.PAUSED:
                     self.draw_pause()
                 elif self.state == GameState.GAME_OVER:
-                    self.save_high_score()
                     self.draw_game_over()
 
             pygame.display.flip()
