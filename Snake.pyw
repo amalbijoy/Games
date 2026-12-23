@@ -1,6 +1,8 @@
-from tkinter import *
-import random
+from collections import deque
 import os
+import random
+import tempfile
+import tkinter as tk
 
 # Game settings (board dimensions divisible by SPACE_SIZE)
 GAME_WIDTH = 690
@@ -14,46 +16,145 @@ BACKGROUND_COLOR = "#000000"
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 HIGH_SCORE_FILE = os.path.join(BASE_DIR, 'Admin', 'SnakeGame.High.txt')
 
+DIRECTION_VECTORS = {
+    "up": (0, -1),
+    "down": (0, 1),
+    "left": (-1, 0),
+    "right": (1, 0),
+}
+OPPOSITE_DIRECTIONS = {
+    "up": "down",
+    "down": "up",
+    "left": "right",
+    "right": "left",
+}
+
+# Module-level game state (populated by main() when launched interactively)
+window = None
+label = None
+canvas = None
+snake = None
+food = None
+score = 0
+high_score = 0
+direction = "down"
+direction_queue = deque(maxlen=2)
+after_id = None
+paused = False
+game_ended = False
+
+
+def initial_snake_coordinates(body_parts=BODY_PARTS, start_direction="down"):
+    """Return unstacked, in-bounds starting coordinates centered on the board."""
+    cols = GAME_WIDTH // SPACE_SIZE
+    rows = GAME_HEIGHT // SPACE_SIZE
+    step_x, step_y = DIRECTION_VECTORS[start_direction]
+
+    if step_x > 0:
+        head_col = max(body_parts - 1, cols // 2)
+    elif step_x < 0:
+        head_col = min(cols - body_parts, cols // 2)
+    else:
+        head_col = cols // 2
+
+    if step_y > 0:
+        head_row = max(body_parts - 1, rows // 2)
+    elif step_y < 0:
+        head_row = min(rows - body_parts, rows // 2)
+    else:
+        head_row = rows // 2
+
+    return [
+        [(head_col - step_x * i) * SPACE_SIZE, (head_row - step_y * i) * SPACE_SIZE]
+        for i in range(body_parts)
+    ]
+
+
 # Load the high score from the file
 def load_high_score():
     try:
-        with open(HIGH_SCORE_FILE, 'r') as file:
-            return int(file.read().strip())  # Added strip() for better file handling
-    except (OSError, ValueError):  # Handle both file and conversion errors
+        with open(HIGH_SCORE_FILE, 'r', encoding='utf-8') as file:
+            return max(0, int(file.read().strip()))
+    except (OSError, ValueError):
         return 0
 
-# Save the high score to the file
-def save_high_score(score):
+
+# Save the high score to the file without clobbering higher or unreadable user data
+def save_high_score(new_score):
+    if type(new_score) is not int or new_score < 0:
+        return
+
+    existing_score = 0
+    if os.path.exists(HIGH_SCORE_FILE):
+        try:
+            with open(HIGH_SCORE_FILE, 'r', encoding='utf-8') as file:
+                raw = file.read().strip()
+        except OSError:
+            print("Warning: Could not read existing high score file; leaving it unchanged")
+            return
+        if raw:
+            try:
+                existing_score = max(0, int(raw))
+            except ValueError:
+                print("Warning: Existing high score file is invalid; leaving it unchanged")
+                return
+
+    if new_score <= existing_score:
+        return
+
+    parent_dir = os.path.dirname(HIGH_SCORE_FILE)
+    target_dir = parent_dir or "."
+    tmp_path = None
     try:
-        os.makedirs(os.path.dirname(HIGH_SCORE_FILE), exist_ok=True)
-        with open(HIGH_SCORE_FILE, 'w') as file:
-            file.write(str(score))
-    except IOError:
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        with tempfile.NamedTemporaryFile(
+            mode='w',
+            encoding='utf-8',
+            dir=target_dir,
+            prefix='.snake_high_',
+            delete=False,
+        ) as file:
+            tmp_path = file.name
+            file.write(str(new_score))
+        os.replace(tmp_path, HIGH_SCORE_FILE)
+        tmp_path = None
+    except OSError:
         print("Warning: Could not save high score to file")
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
 
 # Snake class
 class Snake:
-    def __init__(self):
-        self.body_size = BODY_PARTS
-        self.coordinates = []
+    def __init__(self, body_size=BODY_PARTS, start_direction="down"):
+        self.coordinates = initial_snake_coordinates(body_size, start_direction)
+        self.body_size = len(self.coordinates)
         self.squares = []
 
-        for i in range(0, BODY_PARTS):
-            self.coordinates.append([0, 0])
+        if canvas is not None:
+            for x, y in self.coordinates:
+                square = canvas.create_rectangle(
+                    x, y, x + SPACE_SIZE, y + SPACE_SIZE,
+                    fill=SNAKE_COLOR, tag="snake",
+                )
+                self.squares.append(square)
 
-        for x, y in self.coordinates:
-            square = canvas.create_rectangle(x, y, x + SPACE_SIZE, y + SPACE_SIZE,
-                                           fill=SNAKE_COLOR, tag="snake")
-            self.squares.append(square)
 
 # Food class
 class Food:
     def __init__(self, snake_coordinates):
         self.coordinates = self.generate_food(snake_coordinates)
-        if self.coordinates is not None:
-            canvas.create_oval(self.coordinates[0], self.coordinates[1],
-                              self.coordinates[0] + SPACE_SIZE, self.coordinates[1] + SPACE_SIZE,
-                              fill=FOOD_COLOR, tag="food")
+        if self.coordinates is not None and canvas is not None:
+            canvas.create_oval(
+                self.coordinates[0], self.coordinates[1],
+                self.coordinates[0] + SPACE_SIZE, self.coordinates[1] + SPACE_SIZE,
+                fill=FOOD_COLOR, tag="food",
+            )
 
     def generate_food(self, snake_coordinates):
         occupied = {tuple(coord) for coord in snake_coordinates}
@@ -67,68 +168,99 @@ class Food:
             return None
         return random.choice(free_cells)
 
+
 # Game logic for the next move
 def next_turn(snake, food):
-    global direction, direction_changed, score, high_score, after_id
+    global direction, score, after_id
 
     after_id = None
+    if paused or game_ended:
+        return
+
+    if direction_queue:
+        direction = direction_queue.popleft()
+
     x, y = snake.coordinates[0]
+    step_x, step_y = DIRECTION_VECTORS[direction]
+    x += step_x * SPACE_SIZE
+    y += step_y * SPACE_SIZE
 
-    if direction == "up":
-        y -= SPACE_SIZE
-    elif direction == "down":
-        y += SPACE_SIZE
-    elif direction == "left":
-        x -= SPACE_SIZE
-    elif direction == "right":
-        x += SPACE_SIZE
+    will_eat = (
+        food.coordinates is not None
+        and x == food.coordinates[0]
+        and y == food.coordinates[1]
+    )
 
-    direction_changed = False
-
-    # Fixed: Using consistent list data type for coordinates
     snake.coordinates.insert(0, [x, y])
-    square = canvas.create_rectangle(x, y, x + SPACE_SIZE, y + SPACE_SIZE, fill=SNAKE_COLOR)
-    snake.squares.insert(0, square)
-
-    if food.coordinates is not None and x == food.coordinates[0] and y == food.coordinates[1]:
-        score += 1
-        label.config(text="Score: {}".format(score))
-        canvas.delete("food")
-        food = Food(snake.coordinates)  # Create new food
-        if food.coordinates is None:
-            game_win()
-            return
-    else:
-        # If no food eaten, remove the last square of the snake's body
+    if not will_eat:
+        # Remove the tail before checking collisions so chasing the vacated tail is safe
         del snake.coordinates[-1]
         canvas.delete(snake.squares[-1])
         del snake.squares[-1]
 
     if check_collisions(snake):
         game_over()
-    else:
-        after_id = window.after(SPEED, next_turn, snake, food)
-
-# Change snake direction
-def change_direction(new_direction):
-    global direction, direction_changed
-
-    if direction_changed:
         return
 
-    # Ensure the snake cannot turn directly into itself
-    if new_direction == 'left' and direction != 'right':
-        direction = new_direction
-        direction_changed = True
-    elif new_direction == 'right' and direction != 'left':
-        direction = new_direction
-        direction_changed = True
-    elif new_direction == 'up' and direction != 'down':
-        direction = new_direction
-        direction_changed = True
-    elif new_direction == 'down' and direction != 'up':
-        direction = new_direction
-        direction_changed = True
+    square = canvas.create_rectangle(
+        x, y, x + SPACE_SIZE, y + SPACE_SIZE, fill=SNAKE_COLOR, tag="snake"
+    )
+    snake.squares.insert(0, square)
+
+    if will_eat:
+        score += 1
+        label.config(text=f"Score: {score}")
+        canvas.delete("food")
+        food = Food(snake.coordinates)
+        if food.coordinates is None:
+            game_win()
+            return
+
+    if window is not None:
+        after_id = window.after(SPEED, next_turn, snake, food)
+
+
+# Change snake direction (buffered up to 2 turns to handle fast cornering)
+def change_direction(new_direction):
+    if paused or game_ended or new_direction not in OPPOSITE_DIRECTIONS:
+        return
+
+    last_direction = direction_queue[-1] if direction_queue else direction
+    if new_direction == last_direction:
+        return
+    if new_direction == OPPOSITE_DIRECTIONS[last_direction]:
+        return
+    if len(direction_queue) < direction_queue.maxlen:
+        direction_queue.append(new_direction)
+
+
+# Pause or resume active gameplay
+def toggle_pause(event=None):
+    global paused, after_id
+
+    if game_ended or window is None or canvas is None:
+        return
+
+    if paused:
+        canvas.delete("pause")
+        paused = False
+        after_id = window.after(SPEED, next_turn, snake, food)
+    else:
+        if after_id is not None:
+            window.after_cancel(after_id)
+            after_id = None
+        paused = True
+        center_x = GAME_WIDTH / 2
+        center_y = GAME_HEIGHT / 2
+        canvas.create_text(
+            center_x, center_y - 20,
+            font=('consolas', 56), text="PAUSED", fill="yellow", tag="pause",
+        )
+        canvas.create_text(
+            center_x, center_y + 40,
+            font=('consolas', 20), text="Press P to Resume", fill="white", tag="pause",
+        )
+
 
 # Check if the snake collided
 def check_collisions(snake):
@@ -145,105 +277,128 @@ def check_collisions(snake):
 
     return False
 
-# Win screen when the entire board is filled
-def game_win():
-    global high_score, score, after_id
 
-    if after_id is not None:
+def _show_end_screen(title, title_color):
+    global high_score, after_id, paused, game_ended
+
+    if after_id is not None and window is not None:
         window.after_cancel(after_id)
-        after_id = None
+    after_id = None
+    paused = False
+    game_ended = True
+    direction_queue.clear()
 
     if score > high_score:
         high_score = score
         save_high_score(high_score)
 
+    center_x = GAME_WIDTH / 2
+    center_y = GAME_HEIGHT / 2
     canvas.delete("all")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2,
-                      font=('consolas', 70), text="YOU WIN!", fill="lime", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 80,
-                      font=('consolas', 30), text=f"Final Score: {score}", fill="white", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 120,
-                      font=('consolas', 30), text=f"High Score: {high_score}", fill="white", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 170,
-                      font=('consolas', 20), text="Press R to Restart", fill="yellow", tag="gameover")
+    canvas.create_text(
+        center_x, center_y,
+        font=('consolas', 70), text=title, fill=title_color, tag="gameover",
+    )
+    canvas.create_text(
+        center_x, center_y + 80,
+        font=('consolas', 30), text=f"Final Score: {score}", fill="white", tag="gameover",
+    )
+    canvas.create_text(
+        center_x, center_y + 120,
+        font=('consolas', 30), text=f"High Score: {high_score}", fill="white", tag="gameover",
+    )
+    canvas.create_text(
+        center_x, center_y + 170,
+        font=('consolas', 20), text="Press R to Restart", fill="yellow", tag="gameover",
+    )
+
+
+# Win screen when the entire board is filled
+def game_win():
+    _show_end_screen("YOU WIN!", "lime")
+
 
 # End the game and show score
 def game_over():
-    global high_score, score, after_id
+    _show_end_screen("GAME OVER", "red")
 
-    if after_id is not None:
-        window.after_cancel(after_id)
-        after_id = None
-
-    if score > high_score:
-        high_score = score
-        save_high_score(high_score)
-
-    canvas.delete("all")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2,
-                      font=('consolas', 70), text="GAME OVER", fill="red", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 80,
-                      font=('consolas', 30), text=f"Final Score: {score}", fill="white", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 120,
-                      font=('consolas', 30), text=f"High Score: {high_score}", fill="white", tag="gameover")
-    canvas.create_text(canvas.winfo_width() / 2, canvas.winfo_height() / 2 + 170,
-                      font=('consolas', 20), text="Press R to Restart", fill="yellow", tag="gameover")
 
 # Restart the game
 def restart_game(event=None):
-    global snake, food, direction, direction_changed, score, after_id
-    if after_id is not None:
+    global snake, food, direction, score, after_id, paused, game_ended
+    if after_id is not None and window is not None:
         window.after_cancel(after_id)
-        after_id = None
+    after_id = None
     score = 0
-    direction = 'down'
-    direction_changed = False
+    direction = "down"
+    direction_queue.clear()
+    paused = False
+    game_ended = False
     label.config(text="Score: 0")
     canvas.delete("all")
-    snake = Snake()
+    snake = Snake(start_direction=direction)
     food = Food(snake.coordinates)
-    next_turn(snake, food)
+    if window is not None:
+        after_id = window.after(SPEED, next_turn, snake, food)
+
+
+def on_close():
+    global after_id
+    if after_id is not None and window is not None:
+        window.after_cancel(after_id)
+        after_id = None
+    if window is not None:
+        window.destroy()
+
 
 def main():
-    global window, label, canvas, score, high_score, direction, direction_changed, after_id
+    global window, label, canvas, score, high_score, direction, after_id, paused, game_ended
     high_score = load_high_score()
     # Set up the main window
-    window = Tk()
+    window = tk.Tk()
     window.title("Enhanced Snake Game")
     window.resizable(False, False)
 
     # Initialize game state
     score = 0
-    direction = 'down'
-    direction_changed = False
+    direction = "down"
+    direction_queue.clear()
     after_id = None
+    paused = False
+    game_ended = False
 
     # UI Elements
-    label = Label(window, text="Score: {}".format(score), font=('consolas', 40))
+    label = tk.Label(window, text=f"Score: {score}", font=('consolas', 40))
     label.pack()
 
-    canvas = Canvas(window, bg=BACKGROUND_COLOR, height=GAME_HEIGHT, width=GAME_WIDTH)
+    canvas = tk.Canvas(window, bg=BACKGROUND_COLOR, height=GAME_HEIGHT, width=GAME_WIDTH)
     canvas.pack()
 
     # Center the window on the screen
-    window.update()
-    window_width = window.winfo_width()
-    window_height = window.winfo_height()
+    window.update_idletasks()
+    window_width = window.winfo_reqwidth()
+    window_height = window.winfo_reqheight()
     screen_width = window.winfo_screenwidth()
     screen_height = window.winfo_screenheight()
 
-    x = int((screen_width / 2) - (window_width / 2))
-    y = int((screen_height / 2) - (window_height / 2))
+    x = max(0, int((screen_width - window_width) / 2))
+    y = max(0, int((screen_height - window_height) / 2))
 
     window.geometry(f"{window_width}x{window_height}+{x}+{y}")
 
-    # Bind keys for game control
-    window.bind('<Left>', lambda event: change_direction('left'))
-    window.bind('<Right>', lambda event: change_direction('right'))
-    window.bind('<Up>', lambda event: change_direction('up'))
-    window.bind('<Down>', lambda event: change_direction('down'))
+    # Bind keys for game control (Arrow keys + WASD, P to pause, R to restart)
+    for key, dir_name in (
+        ('<Left>', 'left'), ('<KeyPress-a>', 'left'), ('<KeyPress-A>', 'left'),
+        ('<Right>', 'right'), ('<KeyPress-d>', 'right'), ('<KeyPress-D>', 'right'),
+        ('<Up>', 'up'), ('<KeyPress-w>', 'up'), ('<KeyPress-W>', 'up'),
+        ('<Down>', 'down'), ('<KeyPress-s>', 'down'), ('<KeyPress-S>', 'down'),
+    ):
+        window.bind(key, lambda event, d=dir_name: change_direction(d))
+    window.bind('<KeyPress-p>', toggle_pause)
+    window.bind('<KeyPress-P>', toggle_pause)
     window.bind('<KeyPress-r>', restart_game)
     window.bind('<KeyPress-R>', restart_game)  # Capital R also works
+    window.protocol("WM_DELETE_WINDOW", on_close)
 
     # Allow window to receive key events
     window.focus_set()
